@@ -9,8 +9,13 @@ jobs:
   fast:
     if: github.repository == 'santho090/miles'
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
     env:
+      PARTITION: ${{ matrix.part }}
       PR_HEAD: 7cb4f0eb4d6a6b565f96652c2a6aa8e4778d2e85
     steps:
       - name: Fetch the exact public revisions
@@ -137,14 +142,113 @@ jobs:
           cd "$RUNNER_TEMP/check"
           mkdir -p home
           mv cache home/.cache
-          docker run --rm --init --network none --read-only --cap-drop ALL   --security-opt no-new-privileges --user "$(id -u):$(id -g)"   --tmpfs /tmp:rw,exec,nosuid,nodev,size=3g --shm-size=2g   --mount "type=bind,src=$PWD/miles,dst=/work"   --mount "type=bind,src=$PWD/home,dst=/home/test"   --mount "type=bind,src=$PWD/deps,dst=/opt/env"   --mount "type=bind,src=$PWD/bin,dst=/tools,readonly"   -e HOME=/home/test -e USER=test -e LOGNAME=test -e UV_OFFLINE=1   -e HF_HUB_OFFLINE=1 -e HF_DATASETS_OFFLINE=1 -e RAY_USAGE_STATS_ENABLED=0   -e GLOO_SOCKET_IFNAME=lo -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1   -e PYTHONDONTWRITEBYTECODE=1 -e GITHUB_WORKSPACE=/work   -e SGLANG_SOURCE_ROOT=/work/sglang/python -e MEGATRON_SOURCE_ROOT=/work/Megatron-LM   -e PR_HEAD -w /work fast-base bash -ec '
+          mkdir -p harness
+          cat > harness/inventory.py <<'PY'
+          import collections
+          import json
+          import os
+          from pathlib import Path
+
+
+          def pytest_collection_finish(session):
+              counts = collections.Counter(item.nodeid.split("::", 1)[0] for item in session.items)
+              Path(os.environ["INVENTORY"]).write_text(json.dumps(counts, sort_keys=True))
+
+
+          def pytest_runtest_logreport(report):
+              if report.failed:
+                  print("Failure", report.nodeid, report.longreprtext[-1500:], flush=True)
+          PY
+          cat > harness/partition.py <<'PY'
+          import collections
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          from tests.ci.ci_register import collect_tests, file_timeout
+          from tests.ci.labels import PERF_LABEL
+          from tests.ci.run_suite import auto_partition
+
+
+          def run(name, files, *, collect=False, limit=3600):
+              dest = Path("/tmp", name + ".json")
+              command = ["pytest", "-p", "inventory", "--tb=short", "--durations=10", "-q"]
+              if collect:
+                  command += ["--collect-only"]
+              print("Starting", name, len(files), "paths", flush=True)
+              result = subprocess.run(
+                  ["timeout", "--kill-after=30s", str(limit), *command, *sorted(files)],
+                  env={**os.environ, "INVENTORY": str(dest)},
+                  stdout=subprocess.PIPE if collect else None, text=True,
+              )
+              if result.returncode or not dest.exists():
+                  if result.stdout:
+                      print(result.stdout[-4000:], flush=True)
+                  raise SystemExit(f"{name} failed with status {result.returncode}")
+              return json.loads(dest.read_text())
+
+
+          rank = int(os.environ["PARTITION"])
+          expected = run("all", ["tests/fast"], collect=True, limit=600)
+          registered = collect_tests(sorted(expected))
+          assigned = [[] for _ in range(4)]
+          for stage in ("stage-a-cpu", "stage-b-cpu"):
+              members = [test for test in registered if test.suite == stage]
+              for i in range(4):
+                  assigned[i].extend(auto_partition(members, i, 4))
+          paths = [test.filename for group in assigned for test in group]
+          assert sorted(paths) == sorted(expected) and expected, "test partition does not cover the suite exactly once"
+          plan = [[(t.filename, expected[t.filename]) for t in group] for group in assigned]
+          print("Suite manifest", hashlib.sha256(json.dumps(plan).encode()).hexdigest(),
+                "tests", sum(expected.values()), "parts", [sum(c for _, c in g) for g in plan], flush=True)
+          group = assigned[rank]
+          batches = [(t.filename.replace("/", "-"), [t.filename], file_timeout(t.est_time, t.labels, 0))
+                     for t in group if PERF_LABEL in t.labels]
+          for stage in ("stage-a-cpu", "stage-b-cpu"):
+              shared = [t.filename for t in group if t.suite == stage and PERF_LABEL not in t.labels]
+              if shared:
+                  batches.append((stage, shared, 3600))
+          seen = collections.Counter()
+          errors = []
+          for name, files, limit in batches:
+              try:
+                  counts = run(name, files, limit=limit)
+                  assert counts == {path: expected[path] for path in files}, "collection changed for " + name
+                  seen.update(counts)
+                  print("Verified", name, sum(counts.values()), "tests", flush=True)
+              except (SystemExit, AssertionError) as exc:
+                  errors.append(str(exc))
+                  print("Failed batch", exc, flush=True)
+          if errors:
+              raise SystemExit(str(errors))
+          assert dict(seen) == dict(plan[rank])
+          print("Verified partition", rank, sum(seen.values()), "tests", flush=True)
+          PY
+          docker run --rm --init --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=3g --shm-size=6g \
+            --mount "type=bind,src=$PWD/harness,dst=/harness,readonly" \
+            -e PARTITION \
+            -e MILES_TEST_STALL_DUMP_SECONDS=180 \
+            --mount "type=bind,src=$PWD/miles,dst=/work" \
+            --mount "type=bind,src=$PWD/home,dst=/home/test" \
+            --mount "type=bind,src=$PWD/deps,dst=/opt/env" \
+            --mount "type=bind,src=$PWD/bin,dst=/tools,readonly" \
+            -e HOME=/home/test -e USER=test -e LOGNAME=test -e UV_OFFLINE=1 \
+            -e HF_HUB_OFFLINE=1 -e HF_DATASETS_OFFLINE=1 -e RAY_USAGE_STATS_ENABLED=0 \
+            -e GLOO_SOCKET_IFNAME=lo -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+            -e PYTHONPYCACHEPREFIX=/home/test/.cache/pycache -e GITHUB_WORKSPACE=/work \
+            -e SGLANG_SOURCE_ROOT=/work/sglang/python -e MEGATRON_SOURCE_ROOT=/work/Megatron-LM \
+            -e PR_HEAD -w /work fast-base bash -ec '
               export PATH=/opt/env/bin:/tools:$PATH
               export VIRTUAL_ENV=/opt/env
-              export PYTHONPATH=/work:/work/3rdparty/miles-ext-kernels:/work/packages/miles-dashboard:/work/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT
+              export PYTHONPATH=/harness:/work:/work/3rdparty/miles-ext-kernels:/work/packages/miles-dashboard:/work/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT
               test "$(git rev-parse HEAD)" = "$PR_HEAD"
               uv pip install --no-build-isolation --no-deps -e sglang/radix_transfer_plugins -e packages/miles-gpu-delta
               python tests/ci/verify_source_resolution.py
               python -c "import platform,torch; print(platform.machine(), torch.__version__, torch.backends.cpu.get_cpu_capability())"
-              pytest tests/fast --tb=short --durations=25
+              python /harness/partition.py
               git diff --exit-code HEAD -- miles tests/fast
             '
