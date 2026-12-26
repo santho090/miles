@@ -91,6 +91,7 @@ jobs:
           tokenizers = set()
           for pattern in (
               "utils/chat_template_utils/*.py",
+              "utils/test_mask_utils.py",
               "rollout/generate_hub/test_tool_call_utils.py",
               "rollout/generate_hub/test_single_turn.py",
               "rollout/session/test_token_space_images*.py",
@@ -135,7 +136,7 @@ jobs:
           with concurrent.futures.ThreadPoolExecutor(4) as pool:
               list(pool.map(prepare, sorted(configs | tokenizers)))
           PY
-      - name: Run the fast suite without network access
+      - name: Run the fast suite on an isolated bridge
         shell: bash
         run: |
           set -euo pipefail
@@ -226,27 +227,30 @@ jobs:
           assert dict(seen) == dict(plan[rank])
           print("Verified partition", rank, sum(seen.values()), "tests", flush=True)
           PY
-          docker run --rm --init --network none --read-only --cap-drop ALL \
+          network=$(docker network create --internal --driver bridge --opt com.docker.network.bridge.gateway_mode_ipv4=isolated "suite-$GITHUB_RUN_ID-$PARTITION")
+          trap 'docker network rm "$network" >/dev/null' EXIT
+          docker run --rm --init --network "$network" --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
             --tmpfs /tmp:rw,exec,nosuid,nodev,size=3g --shm-size=6g \
             --mount "type=bind,src=$PWD/harness,dst=/harness,readonly" \
             -e PARTITION \
             -e MILES_TEST_STALL_DUMP_SECONDS=180 \
-            --mount "type=bind,src=$PWD/miles,dst=/work" \
+            --mount "type=bind,src=$PWD/miles,dst=/opt/miles-src" \
             --mount "type=bind,src=$PWD/home,dst=/home/test" \
             --mount "type=bind,src=$PWD/deps,dst=/opt/env" \
             --mount "type=bind,src=$PWD/bin,dst=/tools,readonly" \
             -e HOME=/home/test -e USER=test -e LOGNAME=test -e UV_OFFLINE=1 \
             -e HF_HUB_OFFLINE=1 -e HF_DATASETS_OFFLINE=1 -e RAY_USAGE_STATS_ENABLED=0 \
             -e GLOO_SOCKET_IFNAME=lo -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
-            -e PYTHONPYCACHEPREFIX=/home/test/.cache/pycache -e GITHUB_WORKSPACE=/work \
-            -e SGLANG_SOURCE_ROOT=/work/sglang/python -e MEGATRON_SOURCE_ROOT=/work/Megatron-LM \
-            -e PR_HEAD -w /work fast-base bash -ec '
+            -e PYTHONPYCACHEPREFIX=/home/test/.cache/pycache -e GITHUB_WORKSPACE=/opt/miles-src \
+            -e SGLANG_SOURCE_ROOT=/opt/miles-src/sglang/python -e MEGATRON_SOURCE_ROOT=/opt/miles-src/Megatron-LM \
+            -e PR_HEAD -w /opt/miles-src fast-base bash -ec '
               export PATH=/opt/env/bin:/tools:$PATH
               export VIRTUAL_ENV=/opt/env
-              export PYTHONPATH=/harness:/work:/work/3rdparty/miles-ext-kernels:/work/packages/miles-dashboard:/work/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT
+              export PYTHONPATH=/harness:/opt/miles-src:/opt/miles-src/3rdparty/miles-ext-kernels:/opt/miles-src/packages/miles-dashboard:/opt/miles-src/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT
               test "$(git rev-parse HEAD)" = "$PR_HEAD"
               uv pip install --no-build-isolation --no-deps -e sglang/radix_transfer_plugins -e packages/miles-gpu-delta
+              python -c "import socket; print(socket.gethostbyname(socket.gethostname()))"
               python tests/ci/verify_source_resolution.py
               python -c "import platform,torch; print(platform.machine(), torch.__version__, torch.backends.cpu.get_cpu_capability())"
               python /harness/partition.py
