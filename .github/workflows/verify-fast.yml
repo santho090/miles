@@ -1,0 +1,150 @@
+name: Verify checkpoint recovery on Linux x64
+on:
+  push:
+    branches: [verify/fast-7cb4f0e]
+
+permissions: {}
+
+jobs:
+  fast:
+    if: github.repository == 'santho090/miles'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      PR_HEAD: 7cb4f0eb4d6a6b565f96652c2a6aa8e4778d2e85
+    steps:
+      - name: Fetch the exact public revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          root="$RUNNER_TEMP/check"
+          mkdir -p "$root/cache" "$root/bin"
+          cd "$root"
+          checkout() {
+            git init -q "$1"
+            git -C "$1" fetch --no-tags --depth=1 "https://github.com/$2.git" "$3"
+            git -C "$1" checkout --quiet --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          checkout miles santho090/miles "$PR_HEAD"
+          checkout miles/sglang sgl-project/sglang 9ac3a64545c4061822c68b4c6fd29dd35c3f8c6a
+          checkout miles/Megatron-LM radixark/Megatron-LM 42fd63693b7d9012c0d0bb80f5ec85553f6f2ead
+          checkout miles/3rdparty/miles-ext-kernels radixark/miles-ext-kernels 34da9a8da93b5fe9c7b67d25582bbaf6ddb3653a
+          ref=5ab4d72559e24dda08822774a9818e1fe67c3b65
+          checkout "cache/miles-test-artifacts/$ref" radixark/miles-wheels "$ref"
+          curl -fsSL --retry 3 https://get.helm.sh/helm-v4.2.3-linux-amd64.tar.gz -o helm.tgz
+          echo "e9b88b4ee95b18c706839c28d3a0220e5bc470e9cd9262410c90793c45ff8b7c  helm.tgz" | sha256sum -c -
+          tar -xzf helm.tgz -C bin --strip-components=1 linux-amd64/helm
+          git -C miles log -1 --format='%H %s'
+      - name: Acquire test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/check"
+          df -h .
+          docker build --tag fast-base - <<'DOCKER'
+          FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends git make g++ libsndfile1 && rm -rf /var/lib/apt/lists/*
+          RUN python -m pip install --no-cache-dir --only-binary=:all: uv==0.11.8
+          DOCKER
+          mkdir -p deps scratch
+          docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges   --mount "type=bind,src=$PWD/miles,dst=/src,readonly"   --mount "type=bind,src=$PWD/deps,dst=/opt/env"   --mount "type=bind,src=$PWD/scratch,dst=/scratch"   -e HOME=/tmp -e TMPDIR=/scratch fast-base sh -ec '
+              uv venv /opt/env
+              uv pip install --python /opt/env/bin/python --no-cache --only-binary :all:       -r /src/requirements.txt -r /src/tests/ci/requirements-ci-cpu.txt pytest
+            '
+          df -h .
+      - name: Prepare tokenizer and configuration fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/check/miles"
+          CACHE="$RUNNER_TEMP/check/cache" python3 -I - <<'PY'
+          import ast
+          import concurrent.futures
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path("tests/fast")
+          cache = Path(os.environ["CACHE"]) / "huggingface" / "hub"
+
+
+          def repositories(pattern):
+              repos = set()
+              for path in root.glob(pattern):
+                  for node in ast.walk(ast.parse(path.read_text())):
+                      if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                          if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", node.value):
+                              repos.add(node.value)
+              return repos
+
+
+          configs = repositories("utils/test_flops_utils.py")
+          tokenizers = set()
+          for pattern in (
+              "utils/chat_template_utils/*.py",
+              "rollout/generate_hub/test_tool_call_utils.py",
+              "rollout/generate_hub/test_single_turn.py",
+              "rollout/session/test_token_space_images*.py",
+          ):
+              tokenizers.update(repositories(pattern))
+          tokenizers -= {"application/json", "application/octet-stream", "text/event-stream", "v1/models"}
+          wanted = {
+              "config.json", "tokenizer_config.json", "tokenizer.json", "vocab.json", "merges.txt",
+              "added_tokens.json", "special_tokens_map.json", "preprocessor_config.json",
+              "processor_config.json", "video_preprocessor_config.json", "chat_template.jinja",
+              "tiktoken.model", "tokenizer.model", "tool_declaration_ts.py",
+              "encoding_k3.py",
+          }
+
+
+          def fetch(url):
+              return subprocess.check_output(["curl", "-fsSL", "--retry", "3", "--max-time", "120", url])
+
+
+          def prepare(repo):
+              info = json.loads(fetch(f"https://huggingface.co/api/models/{repo}"))
+              revision = info["sha"]
+              assert re.fullmatch("[0-9a-f]{40}", revision)
+              model = cache / ("models--" + repo.replace("/", "--"))
+              destination = model / "snapshots" / revision
+              destination.mkdir(parents=True, exist_ok=True)
+              for entry in info["siblings"]:
+                  name = entry["rfilename"]
+                  if repo not in tokenizers and name != "config.json":
+                      continue
+                  if name not in wanted and not re.fullmatch(r"(?:configuration|tokenization)_[A-Za-z0-9_]+[.]py", name):
+                      continue
+                  if name == "tokenizer.model" and any(f["rfilename"] == "tokenizer.json" for f in info["siblings"]):
+                      continue
+                  content = fetch(f"https://huggingface.co/{repo}/resolve/{revision}/{name}")
+                  (destination / name).write_bytes(content)
+              (model / "refs").mkdir(exist_ok=True)
+              (model / "refs/main").write_text(revision)
+              print(repo, revision, flush=True)
+
+
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:
+              list(pool.map(prepare, sorted(configs | tokenizers)))
+          PY
+      - name: Run the fast suite without network access
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/check"
+          mkdir -p home
+          mv cache home/.cache
+          docker run --rm --init --network none --read-only --cap-drop ALL   --security-opt no-new-privileges --user "$(id -u):$(id -g)"   --tmpfs /tmp:rw,exec,nosuid,nodev,size=3g --shm-size=2g   --mount "type=bind,src=$PWD/miles,dst=/work"   --mount "type=bind,src=$PWD/home,dst=/home/test"   --mount "type=bind,src=$PWD/deps,dst=/opt/env"   --mount "type=bind,src=$PWD/bin,dst=/tools,readonly"   -e HOME=/home/test -e USER=test -e LOGNAME=test -e UV_OFFLINE=1   -e HF_HUB_OFFLINE=1 -e HF_DATASETS_OFFLINE=1 -e RAY_USAGE_STATS_ENABLED=0   -e GLOO_SOCKET_IFNAME=lo -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1   -e PYTHONDONTWRITEBYTECODE=1 -e GITHUB_WORKSPACE=/work   -e SGLANG_SOURCE_ROOT=/work/sglang/python -e MEGATRON_SOURCE_ROOT=/work/Megatron-LM   -e PR_HEAD -w /work fast-base bash -ec '
+              export PATH=/opt/env/bin:/tools:$PATH
+              export VIRTUAL_ENV=/opt/env
+              export PYTHONPATH=/work:/work/3rdparty/miles-ext-kernels:/work/packages/miles-dashboard:/work/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT
+              test "$(git rev-parse HEAD)" = "$PR_HEAD"
+              uv pip install --no-build-isolation --no-deps -e sglang/radix_transfer_plugins -e packages/miles-gpu-delta
+              python tests/ci/verify_source_resolution.py
+              python -c "import platform,torch; print(platform.machine(), torch.__version__, torch.backends.cpu.get_cpu_capability())"
+              pytest tests/fast --tb=short --durations=25
+              git diff --exit-code HEAD -- miles tests/fast
+            '
